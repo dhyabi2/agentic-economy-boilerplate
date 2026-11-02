@@ -7,7 +7,41 @@
  */
 
 const request = require('supertest');
-const { xnoToRaw, isValidNanoAddress, verifyNanoPayment } = require('../services/nano-verifier');
+const {
+  xnoToRaw,
+  isValidNanoAddress,
+  verifyNanoPayment,
+  assertSafeRpcUrl,
+  RPC_MAX_BYTES,
+} = require('../services/nano-verifier');
+
+const B32 = '13456789abcdefghijkmnopqrstuwxyz';
+const PAY_TO = 'nano_1111111111111111111111111111111111111111111111111117353trpda';
+// Test-only encoder: pubkey hex -> nano_ shaped account (checksum is not
+// checked by the verifier, which compares the decoded key).
+function accountFromPubkeyHex(hex) {
+  let bits = BigInt('0x' + hex);
+  let body = '';
+  for (let i = 0; i < 52; i++) {
+    body = B32[Number(bits & 31n)] + body;
+    bits >>= 5n;
+  }
+  return 'nano_' + body + '11111111';
+}
+// Register a confirmed send, signed for a given order's commitment.
+function addBoundBlock(hash, paymentDetails, { representative } = {}) {
+  FAKE_BLOCKS[hash] = {
+    confirmed: true,
+    amount: paymentDetails.amount_raw,
+    subtype: 'send',
+    contents: {
+      type: 'state',
+      link_as_account: PAY_TO,
+      representative:
+        representative || accountFromPubkeyHex(paymentDetails.representative_pubkey),
+    },
+  };
+}
 
 // Monkey-patch global fetch to return canned block_info responses, keyed by
 // the requested block hash. The verifier only talks to the RPC via fetch.
@@ -150,13 +184,14 @@ describe('HTTP routes', () => {
     expect(res.body.payment_details.recipient.startsWith('nano_')).toBe(true);
   });
 
-  test('POST /confirm-payment dispenses a product after a verified block', async () => {
+  test('POST /confirm-payment dispenses a product after a block bound to the order', async () => {
     const buy = await request(app).get('/buy/classic-cola');
-    const paymentId = buy.body.payment_details.id;
+    const d = buy.body.payment_details;
+    addBoundBlock('c'.repeat(64), d);
 
     const res = await request(app)
       .post('/confirm-payment')
-      .send({ payment_id: paymentId, block_hash: Array(64).fill('a').join('') });
+      .send({ payment_id: d.id, block_hash: 'c'.repeat(64) });
     expect(res.status).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.product.name).toBe('Classic Cola');
@@ -174,16 +209,70 @@ describe('HTTP routes', () => {
     expect(res.body.reason).toBe('Block not found');
   });
 
-  test('POST /confirm-payment rejects a payment already processed', async () => {
+  test('a correct send that is not bound to the order is refused', async () => {
     const buy = await request(app).get('/buy/classic-cola');
-    const paymentId = buy.body.payment_details.id;
-
-    await request(app)
-      .post('/confirm-payment')
-      .send({ payment_id: paymentId, block_hash: Array(64).fill('a').join('') });
+    // same amount and destination, but no commitment: "any unclaimed send"
     const res = await request(app)
       .post('/confirm-payment')
-      .send({ payment_id: paymentId, block_hash: Array(64).fill('a').join('') });
+      .send({ payment_id: buy.body.payment_details.id, block_hash: 'a'.repeat(64) });
+    expect(res.status).toBe(402);
+    expect(res.body.reason).toBe('block is not bound to this order');
+  });
+
+  test('a block bound to order A cannot pay order B', async () => {
+    const a = (await request(app).get('/buy/classic-cola')).body.payment_details;
+    const b = (await request(app).get('/buy/classic-cola')).body.payment_details;
+    addBoundBlock('d'.repeat(64), a);
+    const res = await request(app)
+      .post('/confirm-payment')
+      .send({ payment_id: b.id, block_hash: 'd'.repeat(64) });
+    expect(res.status).toBe(402);
+    expect(res.body.reason).toBe('block is not bound to this order');
+  });
+
+  test('a claimed block hash is refused for any other order (one-to-one)', async () => {
+    const a = (await request(app).get('/buy/classic-cola')).body.payment_details;
+    const b = (await request(app).get('/buy/classic-cola')).body.payment_details;
+    addBoundBlock('e'.repeat(64), a);
+    expect(
+      (await request(app).post('/confirm-payment').send({ payment_id: a.id, block_hash: 'e'.repeat(64) })).status
+    ).toBe(200);
+    // even if a second order somehow carried the same commitment, the hash is spent
+    addBoundBlock('e'.repeat(64), b);
+    const res = await request(app)
+      .post('/confirm-payment')
+      .send({ payment_id: b.id, block_hash: 'e'.repeat(64) });
     expect(res.status).toBe(409);
+  });
+
+  test('POST /confirm-payment rejects a payment already processed', async () => {
+    const d = (await request(app).get('/buy/classic-cola')).body.payment_details;
+    addBoundBlock('c'.repeat(64), d);
+    await request(app).post('/confirm-payment').send({ payment_id: d.id, block_hash: 'c'.repeat(64) });
+    const res = await request(app)
+      .post('/confirm-payment')
+      .send({ payment_id: d.id, block_hash: 'c'.repeat(64) });
+    expect(res.status).toBe(409);
+  });
+});
+
+describe('bounded node lookups', () => {
+  test('remote plain-http RPC URLs are refused, https and loopback allowed', () => {
+    expect(() => assertSafeRpcUrl('http://rpc.example.com')).toThrow();
+    expect(() => assertSafeRpcUrl('https://rpc.nano.to')).not.toThrow();
+    expect(() => assertSafeRpcUrl('http://127.0.0.1:7076')).not.toThrow();
+  });
+
+  test('an oversized node response fails closed', async () => {
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      text: async () => 'x'.repeat(RPC_MAX_BYTES + 1),
+    }));
+    const r = await verifyNanoPayment({ blockHash: 'f'.repeat(64), payTo: PAY_TO, minRaw: 1n });
+    expect(r.verified).toBe(false);
+    expect(r.reason).toMatch(/too large/);
+    expect(global.fetch.mock.calls[0][1].signal).toBeDefined();
+    delete global.fetch;
   });
 });

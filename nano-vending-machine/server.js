@@ -14,7 +14,8 @@
 require('dotenv').config();
 const express = require('express');
 
-const { verifyNanoPayment, xnoToRaw } = require('./services/nano-verifier');
+const crypto = require('crypto');
+const { verifyNanoPayment, xnoToRaw, orderCommitment } = require('./services/nano-verifier');
 
 // Import shared utilities
 let middleware, storage;
@@ -109,9 +110,14 @@ if (middleware) {
   });
 }
 
+// Block hashes being confirmed right now (closes the concurrent-confirm race).
+const inflightBlocks = new Set();
+const CLAIM_WINDOW_S = 7 * 24 * 3600;
+
 // Utility functions
 function generatePaymentId() {
-  return `nano_payment_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+  // opaque and unguessable: it is also the order's claim secret
+  return `nano_payment_${crypto.randomBytes(16).toString('hex')}`;
 }
 
 function generateActivationCode() {
@@ -197,6 +203,11 @@ app.get('/buy/:productId', async (req, res) => {
       status: 'pending',
     };
 
+    paymentData.representativePubkey = orderCommitment(
+      paymentId,
+      paymentData.payTo,
+      paymentData.amountRaw
+    ).toString('hex');
     await storageManager.savePayment(paymentId, paymentData);
 
     const headers = nanoX402Headers(productId, paymentId);
@@ -221,6 +232,11 @@ app.get('/buy/:productId', async (req, res) => {
           amount: NANO_CONFIG.prices[productId],
           currency: 'XNO',
           recipient: NANO_CONFIG.payTo,
+          amount_raw: paymentData.amountRaw,
+          // The send block MUST carry this 32-byte value (hex) as its representative
+          // (encode it as a nano_ account). Without it the block is not bound to
+          // this order and /confirm-payment refuses it.
+          representative_pubkey: paymentData.representativePubkey,
           network: NANO_CONFIG.network,
           expires_at: new Date(Date.now() + 300000).toISOString(),
         },
@@ -253,68 +269,92 @@ app.post('/confirm-payment', async (req, res) => {
       return res.status(408).json({ error: 'Payment expired' });
     }
 
-    // Real on-chain verification against a public Nano RPC. Fails closed:
-    // a missing/unconfirmed/wrong-amount/wrong-address block never passes.
-    const result = await verifyNanoPayment({
-      blockHash: block_hash,
-      payTo: paymentDetails.payTo,
-      minRaw: paymentDetails.amountRaw,
-    });
-
-    if (!result.verified) {
-      logger.warn('Invalid or missing payment', {
-        payment_id,
-        block_hash,
-        reason: result.reason,
-        ip: req.ip,
-      });
-      return res.status(402).json({
-        error: 'Payment not verified',
-        reason: result.reason,
-        message: 'The block is not a confirmed send of the quoted amount to the quoted address.',
-      });
+    // One block pays one order: a claimed hash is recorded (and survives for the
+    // claim window) before anything is credited. The in-flight set closes the
+    // race between two concurrent confirms in this process.
+    const claimKey = `nanoblock_${String(block_hash).toLowerCase()}`;
+    if (!/^[0-9a-f]{64}$/.test(claimKey.slice(10)) || inflightBlocks.has(claimKey)) {
+      return res.status(409).json({ error: 'Block already claimed or invalid' });
     }
+    const prior = await storageManager.getPayment(claimKey);
+    if (prior && prior.payment_id !== payment_id) {
+      return res.status(409).json({ error: 'Block already claimed by another order' });
+    }
+    inflightBlocks.add(claimKey);
+    try {
+      // Real on-chain verification against a public Nano RPC. Fails closed:
+      // a missing/unconfirmed/wrong-amount/wrong-address block never passes.
+      const result = await verifyNanoPayment({
+        blockHash: block_hash,
+        payTo: paymentDetails.payTo,
+        minRaw: paymentDetails.amountRaw,
+        orderId: payment_id,
+      });
 
-    const product = inventory[paymentDetails.productId];
-    product.stock -= 1;
+      if (!result.verified) {
+        logger.warn('Invalid or missing payment', {
+          payment_id,
+          block_hash,
+          reason: result.reason,
+          ip: req.ip,
+        });
+        return res.status(402).json({
+          error: 'Payment not verified',
+          reason: result.reason,
+          message: 'The block is not a confirmed send of the quoted amount to the quoted address.',
+        });
+      }
 
-    paymentDetails.status = 'completed';
-    paymentDetails.block_hash = block_hash;
-    paymentDetails.completed_at = Date.now();
-    await storageManager.savePayment(payment_id, paymentDetails);
+      // Persist the claim (block hash -> order) before crediting anything.
+      await storageManager.savePayment(
+        claimKey,
+        { payment_id, claimed_at: Date.now() },
+        CLAIM_WINDOW_S
+      );
 
-    const digitalProduct = {
-      id: `product_${Date.now()}`,
-      name: product.name,
-      description: product.description,
-      serial_number: `SN${Date.now()}${Math.random().toString(36).substr(2, 4).toUpperCase()}`,
-      activation_code: generateActivationCode(),
-      expires_at: new Date(Date.now() + 86400000).toISOString(), // 24 hours
-      block_hash,
-    };
+      const product = inventory[paymentDetails.productId];
+      product.stock -= 1;
 
-    logger.info('Purchase completed', {
-      payment_id,
-      productId: paymentDetails.productId,
-      block_hash,
-      amountRaw: result.block ? result.block.amount : paymentDetails.amountRaw,
-      ip: req.ip,
-      agentId: paymentDetails.agentId,
-    });
+      paymentDetails.status = 'completed';
+      paymentDetails.block_hash = block_hash;
+      paymentDetails.completed_at = Date.now();
+      await storageManager.savePayment(payment_id, paymentDetails);
 
-    res.json({
-      success: true,
-      message: 'Payment confirmed on-chain and product dispensed',
-      payment: {
-        id: payment_id,
-        amount: paymentDetails.amount,
-        currency: 'XNO',
+      const digitalProduct = {
+        id: `product_${Date.now()}`,
+        name: product.name,
+        description: product.description,
+        serial_number: `SN${Date.now()}${Math.random().toString(36).substr(2, 4).toUpperCase()}`,
+        activation_code: generateActivationCode(),
+        expires_at: new Date(Date.now() + 86400000).toISOString(), // 24 hours
         block_hash,
-        finality: '~1 second, zero fee',
-      },
-      product: digitalProduct,
-      dispensed_at: new Date().toISOString(),
-    });
+      };
+
+      logger.info('Purchase completed', {
+        payment_id,
+        productId: paymentDetails.productId,
+        block_hash,
+        amountRaw: result.block ? result.block.amount : paymentDetails.amountRaw,
+        ip: req.ip,
+        agentId: paymentDetails.agentId,
+      });
+
+      res.json({
+        success: true,
+        message: 'Payment confirmed on-chain and product dispensed',
+        payment: {
+          id: payment_id,
+          amount: paymentDetails.amount,
+          currency: 'XNO',
+          block_hash,
+          finality: '~1 second, zero fee',
+        },
+        product: digitalProduct,
+        dispensed_at: new Date().toISOString(),
+      });
+    } finally {
+      inflightBlocks.delete(claimKey);
+    }
   } catch (error) {
     logger.error('Payment confirmation error', { error: error.message, payment_id, ip: req.ip });
     res.status(500).json({ error: 'Internal server error' });

@@ -12,7 +12,46 @@
  * flag or a simulated check.
  */
 
+const crypto = require('crypto');
+
 const NANO_RPC_BASE = (process.env.NANO_RPC_BASE || 'https://rpc.nano.to').replace(/\/$/, '');
+const RPC_TIMEOUT_MS = 10000;
+const RPC_MAX_BYTES = 64 * 1024;
+
+/** https, or plain http only to a loopback host; anything else is refused. */
+function assertSafeRpcUrl(url) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch {
+    throw new Error('invalid Nano RPC URL');
+  }
+  const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  if (u.protocol === 'https:' || (u.protocol === 'http:' && loopback)) return u;
+  throw new Error('Nano RPC URL must be https (plain http only for loopback)');
+}
+assertSafeRpcUrl(NANO_RPC_BASE);
+
+// Order commitment (xno-call-binding option C): the buyer signs the send block
+// with this 32-byte value as its representative, so the block itself names the
+// order, the destination and the price. A block hash alone is never a proof.
+function orderCommitment(orderId, payTo, priceRaw) {
+  return crypto
+    .createHash('sha256')
+    .update(`xno-binding/v1/rep|${orderId}|${payTo}|${priceRaw}`)
+    .digest();
+}
+
+const B32 = '13456789abcdefghijkmnopqrstuwxyz';
+/** Public key (32 bytes) of a nano_ account string, or null if malformed. */
+function accountToPubkey(addr) {
+  const m = /^(?:nano|xrb)_([13][13456789abcdefghijkmnopqrstuwxyz]{59})$/.exec(addr || '');
+  if (!m) return null;
+  let bits = 0n;
+  for (const ch of m[1].slice(0, 52)) bits = (bits << 5n) | BigInt(B32.indexOf(ch));
+  bits &= (1n << 256n) - 1n;
+  return Buffer.from(bits.toString(16).padStart(64, '0'), 'hex');
+}
 
 // A Nano raw balance base-32 checksum-less address is 64 characters starting
 // with "nano_" or "xrb_". We validate the shape before any network call so an
@@ -58,11 +97,21 @@ async function fetchBlock(hash) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(RPC_TIMEOUT_MS),
   });
   if (!res.ok) {
     throw new Error(`Nano RPC error (HTTP ${res.status})`);
   }
-  const data = await res.json();
+  const declared = Number(res.headers && res.headers.get ? res.headers.get('content-length') : 0);
+  if (declared > RPC_MAX_BYTES) throw new Error('Nano RPC response too large');
+  let data;
+  if (typeof res.text === 'function') {
+    const text = await res.text();
+    if (text.length > RPC_MAX_BYTES) throw new Error('Nano RPC response too large');
+    data = JSON.parse(text);
+  } else {
+    data = await res.json();
+  }
   // rpc.nano.to returns HTTP 200 with { error: "Block not found" } for a
   // hash that does not exist; treat that as a missing block.
   if (data.error === 'Block not found') {
@@ -83,10 +132,12 @@ async function fetchBlock(hash) {
  * @param {object} opts
  * @param {string} opts.blockHash  - the 64-hex block hash a buyer submits as proof
  * @param {string} opts.payTo      - the Nano address this vending machine quoted
- * @param {string|bigint} opts.minRaw - minimum raw amount expected (BigInt or string)
+ * @param {string|bigint} opts.minRaw - raw amount expected (BigInt or string)
+ * @param {string} [opts.orderId] - the issued order; when given the block must carry
+ *   this order's commitment as its representative and pay exactly minRaw
  * @returns {Promise<{verified: boolean, reason?: string, block?: object}>}
  */
-async function verifyNanoPayment({ blockHash, payTo, minRaw }) {
+async function verifyNanoPayment({ blockHash, payTo, minRaw, orderId }) {
   if (!BLOCK_HASH_RE.test(blockHash || '')) {
     return { verified: false, reason: 'invalid block hash' };
   }
@@ -140,6 +191,17 @@ async function verifyNanoPayment({ blockHash, payTo, minRaw }) {
     };
   }
 
+  if (orderId !== undefined) {
+    if (amountRaw !== minRawBig) {
+      return { verified: false, reason: 'amount does not match the order', block };
+    }
+    const want = orderCommitment(orderId, payTo, minRawBig.toString());
+    const got = accountToPubkey(contents.representative);
+    if (!got || !got.equals(want)) {
+      return { verified: false, reason: 'block is not bound to this order', block };
+    }
+  }
+
   return { verified: true, block };
 }
 
@@ -149,4 +211,8 @@ module.exports = {
   isValidNanoAddress,
   verifyNanoPayment,
   fetchBlock,
+  assertSafeRpcUrl,
+  orderCommitment,
+  accountToPubkey,
+  RPC_MAX_BYTES,
 };

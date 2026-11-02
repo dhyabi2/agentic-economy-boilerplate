@@ -56,8 +56,18 @@ The machine never trusts a client flag or a simulated result. `POST
 2. Asks a public Nano RPC: `POST {"action":"block_info","json_block":"true",
    "hash":"<block_hash>"}`.
 3. Requires the block is **confirmed**, is a **send**, paid **exactly this
-   machine's quoted address**, and moved **at least the quoted raw amount**.
-4. Only then does it decrement stock and dispense the digital product.
+   machine's quoted address**, and moved **exactly the quoted raw amount**.
+4. Requires the block is **bound to this order**: its `representative` must be
+   the order commitment `SHA-256("xno-binding/v1/rep|" + payment_id + "|" +
+   recipient + "|" + amount_raw)` (the 402 gives it as `representative_pubkey`,
+   hex; encode it as a `nano_` account). `payment_id` is a random 128-bit id,
+   so a block hash alone, or a block meant for another order, is refused
+   (see xno-call-binding, option C).
+5. Claims the block hash (hash -> order, one-to-one, stored in the storage
+   layer with a 7-day window; durable when `USE_REDIS=true`) before it
+   decrements stock and dispenses the digital product.
+6. Node lookups time out after 10 s, reject responses over 64 KB, and refuse a
+   non-loopback `http://` `NANO_RPC_BASE`.
 
 Any failure (missing block, unconfirmed, wrong amount, wrong address, RPC
 unreachable) returns **402** — it never passes.
@@ -69,7 +79,7 @@ cd nano-vending-machine
 npm test
 ```
 
-13 tests cover exact raw-amount conversion (no float error above 2^53), the
+18 tests cover exact raw-amount conversion (no float error above 2^53), the
 verifier's four fail-closed cases, and the full HTTP flow (402 offer →
 confirm → dispense, and rejection of unverified/already-processed payments)
 against a mocked RPC — no real Nano spent.
@@ -103,8 +113,8 @@ docker run -p 3007:3007 --env PAY_TO=<your_nano_address> nano-vending-machine
 
 1. `GET /buy/classic-cola` → `402` with `x402-accept: nano:mainnet`,
    `x402-amount: 0.01`, `x402-recipient: nano_...`.
-2. Build and broadcast a Nano send block for the exact raw amount to that
-   `x402-recipient` (any Nano wallet or the `nano_pay` client in the
+2. Build and broadcast a Nano send block for the exact `amount_raw` to that
+   `x402-recipient`, with `representative_pubkey` as its representative (any Nano wallet or the `nano_pay` client in the
    `feeless402` PyPI package can do this — no account, no gas).
 3. Retry `POST /confirm-payment` with the resulting block hash as the proof.
 4. The machine verifies it on-chain and returns the product.
