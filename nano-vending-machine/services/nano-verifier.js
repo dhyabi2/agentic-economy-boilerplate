@@ -14,7 +14,7 @@
 
 const crypto = require('crypto');
 
-const NANO_RPC_BASE = (process.env.NANO_RPC_BASE || 'https://rpc.nano.to').replace(/\/$/, '');
+const NANO_RPC_BASE = (process.env.NANO_RPC_BASE || 'https://rainstorm.city/api').replace(/\/$/, '');
 const RPC_TIMEOUT_MS = 10000;
 const RPC_MAX_BYTES = 64 * 1024;
 
@@ -125,7 +125,7 @@ async function fetchBlock(hash) {
   } else {
     data = await res.json();
   }
-  // rpc.nano.to returns HTTP 200 with { error: "Block not found" } for a
+  // Public nodes (e.g. rainstorm.city) return HTTP 200 with { error: "Block not found" } for a
   // hash that does not exist; treat that as a missing block.
   if (data.error === 'Block not found') {
     throw new Error('Block not found');

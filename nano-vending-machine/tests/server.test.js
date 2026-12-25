@@ -272,7 +272,7 @@ describe('HTTP routes', () => {
 describe('bounded node lookups', () => {
   test('remote plain-http RPC URLs are refused, https and loopback allowed', () => {
     expect(() => assertSafeRpcUrl('http://rpc.example.com')).toThrow();
-    expect(() => assertSafeRpcUrl('https://rpc.nano.to')).not.toThrow();
+    expect(() => assertSafeRpcUrl('https://rainstorm.city/api')).not.toThrow();
     expect(() => assertSafeRpcUrl('http://127.0.0.1:7076')).not.toThrow();
   });
 

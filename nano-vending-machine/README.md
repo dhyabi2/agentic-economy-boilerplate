@@ -9,7 +9,7 @@ other protocol examples, so you can compare it side-by-side.
 > verification with a placeholder check; this one actually reads the confirmed
 > block from the network, so it ships the exact fix the project lists under
 > "Add real block chain verification (x402)". The buyer pays XNO; the machine
-> confirms the send block on `https://rpc.nano.to` before dispensing.
+> confirms the send block on `https://rainstorm.city/api` before dispensing.
 
 ## Why Nano here
 
@@ -90,7 +90,7 @@ against a mocked RPC — no real Nano spent.
 |----------|---------|---------|
 | `PORT` | `3007` | HTTP port for this vending machine |
 | `PAY_TO` | demo address | The Nano address that receives XNO — set this to yours in production |
-| `NANO_RPC_BASE` | `https://rpc.nano.to` | Public Nano RPC used for on-chain verification |
+| `NANO_RPC_BASE` | `https://rainstorm.city/api` | Public Nano RPC used for on-chain verification |
 
 ## Endpoints
 
@@ -114,8 +114,7 @@ docker run -p 3007:3007 --env PAY_TO=<your_nano_address> nano-vending-machine
 1. `GET /buy/classic-cola` → `402` with `x402-accept: nano:mainnet`,
    `x402-amount: 0.01`, `x402-recipient: nano_...`.
 2. Build and broadcast a Nano send block for the exact `amount_raw` to that
-   `x402-recipient`, with `representative_pubkey` as its representative (any Nano wallet or the `nano_pay` client in the
-   `feeless402` PyPI package can do this — no account, no gas).
+   `x402-recipient`, with `representative_pubkey` as its representative (any Nano wallet can do this — no account, no gas).
 3. Retry `POST /confirm-payment` with the resulting block hash as the proof.
 4. The machine verifies it on-chain and returns the product.
 
