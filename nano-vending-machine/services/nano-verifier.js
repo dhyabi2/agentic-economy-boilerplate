@@ -177,7 +177,9 @@ async function verifyNanoPayment({ blockHash, payTo, minRaw, orderId }) {
   } else {
     return { verified: false, reason: 'block is not a send' };
   }
-  if (!block.confirmed) {
+  // block_info returns confirmed as the STRING "true" or "false"; "false" is truthy in JS,
+  // so compare the text instead of testing the value.
+  if (String(block.confirmed) !== 'true') {
     return { verified: false, reason: 'block not confirmed' };
   }
 

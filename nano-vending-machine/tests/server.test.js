@@ -149,6 +149,26 @@ describe('nano-verifier', () => {
     expect(result.reason).toBe('amount below required minimum');
   });
 
+  test('fails closed on an unconfirmed block, which block_info reports as the string "false"', async () => {
+    const hash = Array(64).fill('c').join('');
+    FAKE_BLOCKS[hash] = { ...FAKE_BLOCKS[Array(64).fill('a').join('')], confirmed: 'false' };
+    const result = await verifyNanoPayment({
+      blockHash: hash,
+      payTo: 'nano_1111111111111111111111111111111111111111111111111117353trpda',
+      minRaw: xnoToRaw('0.01'),
+    });
+    expect(result.verified).toBe(false);
+    expect(result.reason).toBe('block not confirmed');
+    FAKE_BLOCKS[hash].confirmed = 'true';
+    const ok = await verifyNanoPayment({
+      blockHash: hash,
+      payTo: 'nano_1111111111111111111111111111111111111111111111111117353trpda',
+      minRaw: xnoToRaw('0.01'),
+    });
+    expect(ok.verified).toBe(true);
+    delete FAKE_BLOCKS[hash];
+  });
+
   test('fails closed when paid to the wrong address', async () => {
     const result = await verifyNanoPayment({
       blockHash: Array(64).fill('a').join(''),
