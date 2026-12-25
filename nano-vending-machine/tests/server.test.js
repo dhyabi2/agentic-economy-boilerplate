@@ -89,6 +89,19 @@ describe('nano-verifier', () => {
     expect(isValidNanoAddress('not-an-address')).toBe(false);
   });
 
+  test('xnoToRaw keeps tiny numeric prices and 31-digit raw amounts exact', () => {
+    // String(1e-7) is "1e-7"; Number(...).toFixed(30) would give 99999999999999995474811 raw.
+    expect(xnoToRaw(1e-7)).toBe(100000000000000000000000n);
+    expect(xnoToRaw(5e-7)).toBe(500000000000000000000000n);
+    expect(xnoToRaw(0.015)).toBe(15000000000000000000000000000n);
+    // A raw amount far above 2^53 round-trips through its XNO text unchanged.
+    expect(xnoToRaw('1.234567890123456789012345678901')).toBe(1234567890123456789012345678901n);
+    // Finer than 1 raw, or not a number: refused instead of silently truncated.
+    expect(() => xnoToRaw('0.0000000000000000000000000000001')).toThrow(/finer than 1 raw/);
+    expect(() => xnoToRaw('-1')).toThrow(/Invalid XNO amount/);
+    expect(() => xnoToRaw('abc')).toThrow(/Invalid XNO amount/);
+  });
+
   test('xnoToRaw converts exactly with no float error', () => {
     expect(xnoToRaw('1')).toBe(1000000000000000000000000000000n);
     expect(xnoToRaw('0.01')).toBe(10000000000000000000000000000n);

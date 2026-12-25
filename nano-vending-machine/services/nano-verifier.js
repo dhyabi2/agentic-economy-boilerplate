@@ -65,14 +65,27 @@ const BLOCK_HASH_RE = /^[0-9a-fA-F]{64}$/;
  * (1 XNO would become 1000000000000000019884624838656n).
  */
 function xnoToRaw(xno) {
-  if (typeof xno !== 'string') xno = String(xno);
-  if (xno.includes('e') || xno.includes('E')) {
-    // expand scientific notation (e.g. "1e-7") to a plain decimal first
-    xno = Number(xno).toFixed(30).replace(/0+$/, '').replace(/\.$/, '');
+  if (typeof xno === 'bigint') {
+    if (xno < 0n) throw new Error(`Invalid XNO amount: ${xno}`);
+    return xno * 10n ** 30n;
   }
-  const [intPart = '0', fracPart = ''] = xno.split('.');
-  const frac = fracPart.padEnd(30, '0').slice(0, 30);
-  return BigInt(intPart || '0') * 10n ** 30n + BigInt(frac || '0');
+  // A number is read through its shortest decimal text (0.01 -> "0.01",
+  // 1e-7 -> "1e-7"); the exponent is then applied to the digits as text.
+  // Number(x).toFixed(30) is NOT exact: 1e-7 gives 0.000000099999999999999995474811.
+  const text = String(xno).trim();
+  const m = /^(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(text);
+  if (!m || (m[1] === '' && (m[2] === undefined || m[2] === ''))) {
+    throw new Error(`Invalid XNO amount: ${xno}`);
+  }
+  const digits = (m[1] + (m[2] || '')).replace(/^0+(?=\d)/, '');
+  const scale = 30 - (m[2] || '').length + Number(m[3] || 0);
+  if (scale >= 0) return BigInt(digits) * 10n ** BigInt(scale);
+  // Finer than 1 raw: only zeros may be dropped, anything else is refused.
+  const cut = digits.length + scale;
+  const kept = cut > 0 ? digits.slice(0, cut) : '0';
+  const dropped = cut > 0 ? digits.slice(cut) : digits;
+  if (/[^0]/.test(dropped)) throw new Error(`XNO amount finer than 1 raw: ${xno}`);
+  return BigInt(kept);
 }
 
 /**
